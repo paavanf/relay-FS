@@ -1,7 +1,7 @@
 // reapExpiredChains.service.js
-// Lets go of every expired reservation, in every organisation. Run by a
-// scheduled job (POST /internal/reap-expired) once the app is deployed;
-// nothing schedules it from inside the app.
+// Lets go of every expired reservation, in every organisation. Run by the
+// nightly workflow (scripts/reap-expired.js), or by a call to
+// POST /internal/reap-expired; nothing schedules it from inside the app.
 //
 // Safe to run any number of times, and after a crash:
 //   1. every chain past its time that is not yet marked expired is expired

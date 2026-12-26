@@ -2,8 +2,8 @@
 # Every night at 03:00 IST (21:30 UTC), and whenever "Run workflow" is
 # pressed on the Actions tab, three jobs look after the deployed demo:
 #
-#   reap        asks the API to let go of expired swap reservations
-#               (POST /api/v1/internal/reap-expired, with the shared secret)
+#   reap        ends every proposed swap whose time has run out, and lets go
+#               of the shifts it held (npm run reap:expired)
 #   reset-demo  puts the shared demo back the way the seed builds it: its
 #               sign-ins in Supabase, its ward in the demo database
 #               (npm run seed:demo)
@@ -12,15 +12,19 @@
 #               run, which GitHub emails you about, when Supabase does not
 #               answer (docs/deploy/SUPABASE.md, section 10)
 #
+# None of them goes through the API. It sleeps when idle, and Render's free
+# plan can turn a request from GitHub's shared addresses away (429) instead
+# of waking it, however often it is retried.
+#
 # Something touching the database every night also stops Atlas pausing the
 # free cluster after 30 idle days.
 #
-# Repository secrets (docs/deploy/DEPLOY.md): RELAY_API_URL and
-# INTERNAL_JOB_SECRET for reap; DEMO_MONGODB_URI, SUPABASE_URL,
-# SUPABASE_PUBLISHABLE_KEY and SUPABASE_SERVICE_ROLE_KEY for reset-demo;
-# SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY for keep-alive. Until a job's
-# secrets are set, it says so and stops without failing; once they are, any
-# failure fails the run.
+# Repository secrets (docs/deploy/DEPLOY.md): DEMO_MONGODB_URI, SUPABASE_URL
+# and SUPABASE_PUBLISHABLE_KEY for reap; the same three and
+# SUPABASE_SERVICE_ROLE_KEY for reset-demo; SUPABASE_URL and
+# SUPABASE_SERVICE_ROLE_KEY for keep-alive. Until a job's secrets are set, it
+# says so and stops without failing; once they are, any failure fails the
+# run.
 name: Nightly
 
 on:
@@ -41,31 +45,49 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     env:
-      RELAY_API_URL: ${{ secrets.RELAY_API_URL }}
-      INTERNAL_JOB_SECRET: ${{ secrets.INTERNAL_JOB_SECRET }}
+      DEMO_MONGODB_URI: ${{ secrets.DEMO_MONGODB_URI }}
+      # Never contacted here: the server's own settings, which the reaper
+      # loads, require them.
+      SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+      SUPABASE_PUBLISHABLE_KEY: ${{ secrets.SUPABASE_PUBLISHABLE_KEY }}
     steps:
       - name: Check the secrets are set
         id: secrets
         run: |
-          if [ -z "$RELAY_API_URL" ] || [ -z "$INTERNAL_JOB_SECRET" ]; then
-            echo "::notice title=Reap skipped::Set the RELAY_API_URL and INTERNAL_JOB_SECRET repository secrets to run this job (docs/deploy/DEPLOY.md)."
+          if [ -z "$DEMO_MONGODB_URI" ] || [ -z "$SUPABASE_URL" ] || [ -z "$SUPABASE_PUBLISHABLE_KEY" ]; then
+            echo "::notice title=Reap skipped::Set the DEMO_MONGODB_URI, SUPABASE_URL and SUPABASE_PUBLISHABLE_KEY repository secrets to run this job (docs/deploy/DEPLOY.md)."
             echo "ready=false" >> "$GITHUB_OUTPUT"
           else
             echo "ready=true" >> "$GITHUB_OUTPUT"
           fi
 
-      # The API sleeps when idle, so the first try may spend a minute waking
-      # it; a failed try is retried, and the last failure fails the job.
+      - uses: actions/checkout@v4
+        if: steps.secrets.outputs.ready == 'true'
+
+      - uses: actions/setup-node@v4
+        if: steps.secrets.outputs.ready == 'true'
+        with:
+          node-version-file: .node-version
+          cache: npm
+
+      # The same install as reset-demo's, below.
+      - name: Install the backend
+        if: steps.secrets.outputs.ready == 'true'
+        env:
+          MONGOMS_DISABLE_POSTINSTALL: '1'
+        run: npm ci --workspace backend
+
       - name: Release expired swap reservations
         if: steps.secrets.outputs.ready == 'true'
-        run: |
-          curl --fail-with-body --silent --show-error \
-            --retry 4 --retry-delay 20 --retry-all-errors --max-time 120 \
-            -X POST "${RELAY_API_URL%/}/api/v1/internal/reap-expired" \
-            -H "X-Internal-Job-Secret: $INTERNAL_JOB_SECRET"
-          echo
+        env:
+          MONGODB_URI: ${{ secrets.DEMO_MONGODB_URI }}
+        run: npm run reap:expired --workspace backend
 
   reset-demo:
+    # After the reaper, whether or not it passed, so the two never work on
+    # the demo ward at the same time.
+    needs: reap
+    if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     env:

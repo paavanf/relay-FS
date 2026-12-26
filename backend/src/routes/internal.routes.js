@@ -2,7 +2,9 @@
 // Mounted under /internal. Jobs a scheduler calls with no user behind them,
 // each guarded by the shared secret in the X-Internal-Job-Secret header
 // (middleware/requireJobSecret.js). Nothing inside the app calls these or
-// schedules them; that is set up with the deployment.
+// schedules them. Nor does the nightly workflow: it runs the same reaper
+// straight on the database (scripts/reap-expired.js), since the deployed API
+// may be asleep.
 //
 //   POST /reap-expired   lets go of every expired swap reservation
 

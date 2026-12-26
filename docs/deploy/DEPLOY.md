@@ -60,7 +60,7 @@ The API needs one random secret, `INTERNAL_JOB_SECRET`, and a second for the opt
 node -e "console.log(require('crypto').randomBytes(48).toString('base64url'))"
 ```
 
-Each comes out 64 characters long, and production refuses anything shorter than 32. Keep them in a password manager, never in the repository. `INTERNAL_JOB_SECRET` is given to GitHub as well, in step 6. Sign-in needs no secret of Relay's own: the API checks Supabase's tokens against the project's public keys.
+Each comes out 64 characters long, and production refuses anything shorter than 32. Keep them in a password manager, never in the repository. Both go to Render alone. Sign-in needs no secret of Relay's own: the API checks Supabase's tokens against the project's public keys.
 
 ## 3. Vercel: the first deploy
 
@@ -125,8 +125,8 @@ Leave the order of the rewrites alone. The API rewrite comes first and the app's
 
 `.github/workflows/nightly.yml` runs at 21:30 UTC (03:00 IST) every night. It also runs when *Run workflow* is pressed. It has three jobs:
 
-- **reap**: `POST /api/v1/internal/reap-expired` with the job secret, which lets go of swap reservations whose time ran out. It retries while the API wakes.
-- **reset-demo**: installs the backend and runs `npm run seed:demo -- --yes`. That makes the demo's accounts in Supabase (or puts their password back), and puts the shared ward back in the demo database as the seed builds it. It changes nothing outside either.
+- **reap**: installs the backend and runs `npm run reap:expired`, which ends every proposed swap whose time ran out, in every organisation, and lets go of the shifts it held. It works straight on the database, not through the API: while the API sleeps, Render's free plan can turn requests from GitHub's shared addresses away (429, `x-render-routing: hibernate-rate-limited`) instead of waking it, however often they are retried. Render does not document this, but other projects have reported it.
+- **reset-demo**: installs the backend and runs `npm run seed:demo -- --yes`. That makes the demo's accounts in Supabase (or puts their password back), and puts the shared ward back in the demo database as the seed builds it. It changes nothing outside either. It waits for `reap` to finish, whether or not that passed, so the two never work on the demo ward at once.
 - **keep-alive**: lists one user through Supabase's Admin API, so the free project never sits 7 days without database activity, and pauses. If Supabase does not answer it fails, and so does the run ([SUPABASE.md](SUPABASE.md), section 10).
 
 Something touches the database every night, so Atlas never sees the free cluster idle for 30 days, and never pauses it.
@@ -135,13 +135,11 @@ Something touches the database every night, so Atlas never sees the free cluster
 
    | Secret | Value |
    | --- | --- |
-   | `RELAY_API_URL` | `https://<service>.onrender.com`. The Vercel address works too, through its `/api` rewrite |
-   | `INTERNAL_JOB_SECRET` | The same value as on Render |
    | `DEMO_MONGODB_URI` | The same string as Render's `MONGODB_URI`. The seed refuses any database whose name does not end in `-demo` |
    | `SUPABASE_URL`, `SUPABASE_PUBLISHABLE_KEY` | The production project's URL and publishable key, as on Render |
    | `SUPABASE_SERVICE_ROLE_KEY` | The production project's **secret** key (`sb_secret_...`). This is the only place it is kept. The seed only touches the demo's own `.test` accounts that carry its marker |
 
-2. *Actions* → *Nightly* → *Run workflow*. This first run makes the demo's accounts and builds its ward, and **the demo's sign-in buttons only work after it**. `reap` prints something like `{"expired":0,"released":0}`. `reset-demo` ends with the demo's accounts and stories. `keep-alive` says the project is awake.
+2. *Actions* → *Nightly* → *Run workflow*. This first run makes the demo's accounts and builds its ward, and **the demo's sign-in buttons only work after it**. `reap` ends with something like `Expired swaps ended: 0. Stray reservations cleared: 0.` `reset-demo` ends with the demo's accounts and stories. `keep-alive` says the project is awake.
 3. Make sure GitHub can tell you when a run fails: GitHub → *Settings* → *Notifications* → *System* → *Actions* → *Email*, and *Only notify for failed workflows*. Failed scheduled runs are reported to whoever created the workflow, or last changed its schedule.
 
 Without its secrets, each job prints a notice saying which are missing and stops without failing. With them set, any failure fails the run.
@@ -239,6 +237,7 @@ The live site runs the old sign-in until `supabase-auth` is merged into `main`. 
 | Render's log says `Invalid environment configuration` and names a `SUPABASE_` setting | `SUPABASE_URL` or `SUPABASE_PUBLISHABLE_KEY` is missing, a secret key was given as the publishable one, or `SUPABASE_SERVICE_ROLE_KEY` is set on Render | Give Render the URL and the **publishable** key only. Delete `SUPABASE_SERVICE_ROLE_KEY` there: it belongs in GitHub alone |
 | Every request is refused with 429, "Too many requests from your network" | `TRUST_PROXY` too low: everyone looks like Vercel's few addresses and shares one count | Step 8. The counts are kept in memory and start again when the service restarts |
 | The demo's sign-in buttons say the email or password is wrong | The demo's accounts don't exist in Supabase yet, or a visitor changed the password | Run the nightly workflow by hand (step 6), with its Supabase secrets set. It makes the accounts, and puts the password back |
+| The nightly run failed at `reap` | The database did not answer, or `DEMO_MONGODB_URI` is wrong | The job's log gives the reason. `npm run db:check` with the same string explains it, read-only |
 | The nightly run failed at `keep-alive` | Supabase did not answer: the project is paused, or `SUPABASE_URL` or `SUPABASE_SERVICE_ROLE_KEY` is wrong | Restore the project ([SUPABASE.md](SUPABASE.md), section 10), then run the workflow by hand |
 | Render restarts the service, reporting it ran out of memory | The free plan has 512 MB. A generation holds its whole problem in memory while it runs (one at a time) | See the numbers below, which leave over 300 MB spare. Check Render's metrics for what was running: a far larger organisation's generation is the likeliest cause |
 | The nightly workflow stopped running | GitHub turns off scheduled workflows in a repository with no commits for 60 days, after emailing a warning | Turn it back on from the *Actions* tab |
@@ -266,7 +265,7 @@ These were measured before sign-in moved to Supabase, when the server also check
 | `SUPABASE_URL` | asked for | public | The production Supabase project, `https://<project-ref>.supabase.co` |
 | `SUPABASE_PUBLISHABLE_KEY` | asked for | public | Its publishable key. The server refuses a secret key here |
 | `SUPABASE_WEBHOOK_SECRET` | asked for, may be empty | **secret** | Switches on the account webhook ([SUPABASE.md](SUPABASE.md), section 8) |
-| `INTERNAL_JOB_SECRET` | asked for | **secret** | The same value as the GitHub secret |
+| `INTERNAL_JOB_SECRET` | asked for | **secret** | Guards `POST /api/v1/internal/reap-expired`. The server refuses to start without it |
 | `FRONTEND_URL` | asked for | public | The Vercel address. Links and the allowed origin come from it |
 | `CORS_ORIGIN` | asked for | public | The Vercel address. Production allows `FRONTEND_URL`'s origin alone |
 | `TRUST_PROXY` | `2` | public | Vercel's edge and Render's proxy (step 8) |
@@ -288,8 +287,6 @@ These were measured before sign-in moved to Supabase, when the server also check
 
 | Setting | Value | Kind |
 | --- | --- | --- |
-| `RELAY_API_URL` | `https://<service>.onrender.com` | public |
-| `INTERNAL_JOB_SECRET` | as on Render | **secret** |
 | `DEMO_MONGODB_URI` | as Render's `MONGODB_URI` | **secret** |
 | `SUPABASE_URL`, `SUPABASE_PUBLISHABLE_KEY` | the production project's | public |
 | `SUPABASE_SERVICE_ROLE_KEY` | the production project's secret key (`sb_secret_...`) | **secret** - it can do anything to every account. This is the only place it is kept |
